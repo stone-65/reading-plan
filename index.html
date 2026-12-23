@@ -118,6 +118,14 @@ button { cursor: pointer; }
 .session p { margin: 0 0 8px; }
 .session .actions { margin-bottom: 8px; }
 .code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 20px; font-weight: 600; user-select: all; -webkit-user-select: all; overflow-wrap: anywhere; }
+.pray { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin-bottom: 10px; }
+.pray .t { font-family: "Literata", Georgia, serif; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 4px; }
+.pray .fine { margin: 0 0 10px; }
+.pray .how { font-style: italic; }
+.pray input, .pray textarea { margin-bottom: 10px; }
+.pray textarea { min-height: 80px; }
+#prayer h2 { font-family: "Literata", Georgia, serif; font-size: 18px; margin: 22px 0 10px; }
+.today-list { padding-bottom: 14px; }
 hr { border: 0; border-top: 1px solid var(--line); margin: 20px 0; }
 label.q { display: block; font-weight: 600; margin-bottom: 8px; }
 textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); font-family: "Literata", Georgia, serif; font-size: 17px; line-height: 1.55; }
@@ -155,11 +163,13 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
     <div class="tabs" role="tablist">
       <button class="tab" id="tabRead" role="tab" aria-selected="true" type="button">Read</button>
       <button class="tab" id="tabNotes" role="tab" aria-selected="false" type="button">My notes</button>
+      <button class="tab" id="tabPrayer" role="tab" aria-selected="false" type="button">Prayer</button>
     </div>
   </header>
   <main>
     <section id="read" aria-label="Today’s reading"></section>
     <section id="notes" aria-label="My notes" hidden></section>
+    <section id="prayer" aria-label="Prayer list" hidden></section>
   </main>
 </div>
 <div id="panel" hidden role="dialog" aria-modal="true" aria-labelledby="pt">
@@ -1224,8 +1234,16 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
   var col = null, dlNs = null, syncMsg = "";
   var timers = {}, queue = Promise.resolve(), remoteT = {}, uploaded = false;
 
+  var PRAYER_KEY = "readingPlanPrayers";
+  var prayers = {};      /* id -> { text, how, made, done, gone, t } */
+  function isPrayer(k) { return k.indexOf("p-") === 0; }
   function loadLocal() {
     try { var s = localStorage.getItem(LS_KEY); if (s) entries = JSON.parse(s) || {}; } catch (e) { entries = {}; }
+    try { var q = localStorage.getItem(PRAYER_KEY); if (q) prayers = JSON.parse(q) || {}; } catch (e) { prayers = {}; }
+    Object.keys(entries).forEach(function (k) { if (isPrayer(k)) delete entries[k]; });
+  }
+  function savePrayers() {
+    try { localStorage.setItem(PRAYER_KEY, JSON.stringify(prayers)); } catch (e) { /* storage may be unavailable */ }
   }
   function saveLocal() {
     try { localStorage.setItem(LS_KEY, JSON.stringify(entries)); } catch (e) { /* storage may be unavailable */ }
@@ -1247,8 +1265,10 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
     if (!col || (col.direct && !ready)) return;
     var target = col;
     function run() {
-      var e = entries[k];
-      var op = e ? target.doc(k).set({ n: e.n, r: !!e.r, t: e.t }) : target.doc(k).delete();
+      var e = isPrayer(k) ? prayers[k] : entries[k];
+      var op = !e ? target.doc(k).delete() : target.doc(k).set(isPrayer(k)
+        ? { text: e.text, how: e.how, made: e.made, done: e.done, gone: !!e.gone, t: e.t }
+        : { n: e.n, r: !!e.r, t: e.t });
       return op.then(function () {
         remoteT[k] = e ? e.t : undefined;
         setStatus("Saved and synced");
@@ -1260,17 +1280,26 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
     if (target.direct) run(); else queue = queue.then(run);
   }
   function uploadNewer() {
-    Object.keys(entries).forEach(function (k) {
-      if (remoteT[k] === undefined || entries[k].t > remoteT[k]) pushKey(k);
+    Object.keys(entries).concat(Object.keys(prayers)).forEach(function (k) {
+      var e = isPrayer(k) ? prayers[k] : entries[k];
+      if (remoteT[k] === undefined || e.t > remoteT[k]) pushKey(k);
     });
   }
 
   function mergeRemote(snap) {
-    var changed = {}, any = false;
+    var changed = {}, any = false, prayed = false;
     snap.docs.forEach(function (d) {
       if (d.id === "info") return;
       var r = d.data(); if (!r) return;
       remoteT[d.id] = r.t || 0;
+      if (isPrayer(d.id)) {
+        var p = prayers[d.id];
+        if (!p || (r.t || 0) > (p.t || 0)) {
+          prayers[d.id] = { text: String(r.text || ""), how: String(r.how || ""), made: r.made || 0, done: r.done || 0, gone: !!r.gone, t: r.t || 0 };
+          prayed = true;
+        }
+        return;
+      }
       var l = entries[d.id], n = String(r.n || "");
       var mine = l ? l.n.trim() : "", theirs = n.trim();
       if (session && session.joining && mine && mine !== theirs) {
@@ -1282,6 +1311,12 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
       } else return;
       changed[d.id] = true; any = true;
     });
+    if (prayed) {
+      savePrayers();
+      var at = document.activeElement;
+      if (view === "prayer" && !(at && /^(INPUT|TEXTAREA)$/.test(at.tagName))) renderPrayer();
+      if (view === "read" && !any && !(at && at.id === "note")) renderCard();
+    }
     if (!any) return;
     saveLocal();
     var ta = $("#note");
@@ -1295,7 +1330,7 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
 
   /* ---------- Session code sync (hosted copy only) ---------- */
   var FIREBASE = {
-    apiKey: "AIzaSyCzSkbJJR_veYINkuDt_lJk3wWlhO7PNM8",
+    apiKey: "PASTE_KEY_HERE",
     authDomain: "reading-plan-40f5e.firebaseapp.com",
     projectId: "reading-plan-40f5e",
     storageBucket: "reading-plan-40f5e.firebasestorage.app",
@@ -1402,7 +1437,7 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
       box.append(
         el("p", { text: "Your session code:" }),
         el("p", { class: "code", text: fmtCode(session.code) }),
-        el("p", { class: "fine", text: "On your other device, open this page, go to My notes and enter this code. Anyone with the code can read and change your notes, so keep it private." }),
+        el("p", { class: "fine", text: "On your other device, open this page, go to My notes and enter this code. Anyone with the code can read and change your notes and prayers, so keep it private." }),
         el("div", { class: "actions" },
           el("button", { class: "btn", type: "button", text: "Copy code", onclick: function () {
             if (!navigator.clipboard) { setSessionMsg("Press and hold the code to copy it."); return; }
@@ -1420,7 +1455,7 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
     }
     box.append(
       el("p", { class: "fine", id: "sessionMsg", "aria-live": "polite", text: sessionMsg }),
-      el("p", { class: "fine", text: "Session notes are stored in an online database that the plan’s organizer can access." }));
+      el("p", { class: "fine", text: "Session notes and prayers are stored in an online database that the plan’s organizer can access." }));
     return box;
   }
   function initSession() {
@@ -1558,6 +1593,7 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
       BG[k] ? bgBox(BG[k], LIVE[k]) : "",
       NO_MEETING[k] ? el("p", { class: "notice", text: "No group meeting this Wednesday." }) : "",
       loc.d === weekLen(loc.w) - 1 ? questionsBox(loc.w, !!NO_MEETING[k]) : "",
+      prayToday(),
       el("hr"),
       el("label", { class: "q", for: "note", text: "Explain in your own words what you read. How does this apply to your life and what is God teaching you?" }),
       ta,
@@ -1690,6 +1726,92 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
     paint();
   }
 
+  /* ---------- Prayer list ---------- */
+  var draft = "", editing = null, armed = null;   /* editing: { id, mode, text, how } */
+  function prayerIds(answered) {
+    return Object.keys(prayers).filter(function (id) { var p = prayers[id]; return !p.gone && !!p.done === answered; })
+      .sort(function (a, b) { return answered ? prayers[b].done - prayers[a].done : prayers[a].made - prayers[b].made; });
+  }
+  function dayText(ms) { return new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }); }
+  function putPrayer(id, changes) {
+    var p = prayers[id] || { text: "", how: "", made: Date.now(), done: 0, gone: false };
+    for (var key in changes) p[key] = changes[key];
+    p.t = Math.max(Date.now(), (p.t || 0) + 1);
+    prayers[id] = p;
+    savePrayers();
+    pushKey(id);
+  }
+  function addPrayer() {
+    var text = draft.trim();
+    if (!text) return;
+    draft = "";
+    putPrayer("p-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8), { text: text });
+    renderPrayer();
+  }
+  function smallBtn(label, fn, primary) { return el("button", { class: "btn" + (primary ? " primary" : ""), type: "button", text: label, onclick: fn }); }
+  function prayerCard(id) {
+    var p = prayers[id], box = el("div", { class: "pray" });
+    if (editing && editing.id === id) {
+      var t = el("input", { class: "search", type: "text", maxlength: "500", "aria-label": "Prayer request" });
+      t.value = editing.text;
+      t.addEventListener("input", function () { editing.text = t.value; });
+      var h = el("textarea", { maxlength: "1000", "aria-label": "How God answered", placeholder: "How did God answer? (optional)" });
+      h.value = editing.how;
+      h.addEventListener("input", function () { editing.how = h.value; });
+      if (editing.mode === "edit") box.append(t); else box.append(el("p", { class: "t", text: p.text }));
+      if (editing.mode === "answer" || p.done) box.append(h);
+      box.append(el("div", { class: "actions" },
+        smallBtn("Save", function () {
+          var changes = { how: editing.how.trim() };
+          if (editing.mode === "edit") { if (!editing.text.trim()) return; changes.text = editing.text.trim(); }
+          else changes.done = Date.now();
+          editing = null; putPrayer(id, changes); renderPrayer();
+        }, true),
+        smallBtn("Cancel", function () { editing = null; renderPrayer(); })));
+      return box;
+    }
+    box.append(el("p", { class: "t", text: p.text }),
+      el("p", { class: "fine", text: p.done ? "Answered " + dayText(p.done) + " · added " + dayText(p.made) : "Added " + dayText(p.made) }));
+    if (p.done && p.how) box.append(el("p", { class: "t how", text: p.how }));
+    var start = function (mode) { return function () { editing = { id: id, mode: mode, text: p.text, how: p.how }; armed = null; renderPrayer(); }; };
+    box.append(el("div", { class: "actions" },
+      p.done ? smallBtn("Move back", function () { putPrayer(id, { done: 0 }); renderPrayer(); }) : smallBtn("Answered", start("answer"), true),
+      smallBtn("Edit", start("edit")),
+      smallBtn(armed === id ? "Tap again to delete" : "Delete", function () {
+        if (armed !== id) { armed = id; renderPrayer(); return; }
+        armed = null; putPrayer(id, { text: "", how: "", gone: true }); renderPrayer();
+      })));
+    return box;
+  }
+  function renderPrayer() {
+    var box = $("#prayer"); box.textContent = "";
+    var input = el("input", { class: "search", id: "newPrayer", type: "text", maxlength: "500", placeholder: "A name or a need", "aria-label": "New prayer request" });
+    input.value = draft;
+    input.addEventListener("input", function () { draft = input.value; });
+    input.addEventListener("keydown", function (e) { if (e.key === "Enter") addPrayer(); });
+    var open = prayerIds(false), done = prayerIds(true);
+    box.append(input,
+      el("div", { class: "row", style: "margin-top:0" }, smallBtn("Add request", addPrayer, true)),
+      el("p", { class: "fine", text: session
+        ? "Synced with your session code and stored in an online database the plan’s organizer can access. Consider using first names or initials."
+        : "Private to you. Consider using first names or initials." }),
+      el("h2", { text: "Praying for (" + open.length + ")" }));
+    if (!open.length) box.append(el("p", { class: "empty", text: "No open requests. Add one above." }));
+    open.forEach(function (id) { box.append(prayerCard(id)); });
+    if (done.length) {
+      box.append(el("h2", { text: "Answered (" + done.length + ")" }));
+      done.forEach(function (id) { box.append(prayerCard(id)); });
+    }
+  }
+  function prayToday() {
+    var open = prayerIds(false);
+    if (!open.length) return "";
+    var list = el("ul");
+    open.forEach(function (id) { list.append(el("li", { text: prayers[id].text })); });
+    return el("div", { class: "qbox today-list" }, el("h3", { text: "Pray today" }), list,
+      smallBtn("Open prayer list", function () { switchView("prayer"); }));
+  }
+
   /* ---------- Tabs ---------- */
   function switchView(v) {
     view = v;
@@ -1697,7 +1819,10 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
     $("#tabNotes").setAttribute("aria-selected", v === "notes" ? "true" : "false");
     $("#read").hidden = v !== "read";
     $("#notes").hidden = v !== "notes";
-    if (v === "read") { renderStrip(); renderCard(); } else renderNotes();
+    $("#tabPrayer").setAttribute("aria-selected", v === "prayer" ? "true" : "false");
+    $("#prayer").hidden = v !== "prayer";
+    armed = null;
+    if (v === "read") { renderStrip(); renderCard(); } else if (v === "notes") renderNotes(); else renderPrayer();
     window.scrollTo(0, 0);
   }
 
@@ -1708,6 +1833,7 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
   buildRead();
   $("#tabRead").addEventListener("click", function () { switchView("read"); });
   $("#tabNotes").addEventListener("click", function () { switchView("notes"); });
+  $("#tabPrayer").addEventListener("click", function () { switchView("prayer"); });
   $("#closePanel").addEventListener("click", function () { $("#panel").hidden = true; });
   $("#selAll").addEventListener("click", function () { var x = $("#exportText"); x.focus(); x.select(); });
   $("#closeImport").addEventListener("click", function () { $("#importPanel").hidden = true; });
