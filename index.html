@@ -114,6 +114,10 @@ button { cursor: pointer; }
 .qbox h3 { margin: 0 0 10px; font-family: "Literata", Georgia, serif; font-size: 18px; }
 .qbox ol { margin: 0; padding-left: 22px; }
 .qbox li { margin: 0 0 12px; font-family: "Literata", Georgia, serif; line-height: 1.55; }
+.session { padding-bottom: 14px; margin: 0 0 14px; }
+.session p { margin: 0 0 8px; }
+.session .actions { margin-bottom: 8px; }
+.code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 20px; font-weight: 600; user-select: all; -webkit-user-select: all; overflow-wrap: anywhere; }
 hr { border: 0; border-top: 1px solid var(--line); margin: 20px 0; }
 label.q { display: block; font-weight: 600; margin-bottom: 8px; }
 textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); font-family: "Literata", Georgia, serif; font-size: 17px; line-height: 1.55; }
@@ -1229,7 +1233,7 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
   function setStatus(t) { syncMsg = t; var s = $("#status"); if (s) s.textContent = t; }
 
   function commit(k, e) {
-    if (!e.n.trim() && !e.r) delete entries[k]; else entries[k] = e;
+    if (!e.n.trim() && !e.r && !session) delete entries[k]; else entries[k] = e; /* in a session, empty entries are kept so clearing a note syncs */
     saveLocal();
     setStatus(col ? "Saving…" : "Saved on this device");
     renderStrip();
@@ -1240,10 +1244,11 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
     timers[k] = setTimeout(function () { pushKey(k); }, 800);
   }
   function pushKey(k) {
-    if (!col) return;
-    queue = queue.then(function () {
+    if (!col || (col.direct && !ready)) return;
+    var target = col;
+    function run() {
       var e = entries[k];
-      var op = e ? col.doc(k).set({ n: e.n, r: !!e.r, t: e.t }) : col.doc(k).delete();
+      var op = e ? target.doc(k).set({ n: e.n, r: !!e.r, t: e.t }) : target.doc(k).delete();
       return op.then(function () {
         remoteT[k] = e ? e.t : undefined;
         setStatus("Saved and synced");
@@ -1251,21 +1256,177 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
         if (err && err.code === "invalid_argument") { col = null; setStatus("Saved on this device only"); }
         else setStatus("Saved on this device. Sync isn’t working right now.");
       });
+    }
+    if (target.direct) run(); else queue = queue.then(run);
+  }
+  function uploadNewer() {
+    Object.keys(entries).forEach(function (k) {
+      if (remoteT[k] === undefined || entries[k].t > remoteT[k]) pushKey(k);
     });
   }
 
   function mergeRemote(snap) {
+    var changed = {}, any = false;
     snap.docs.forEach(function (d) {
+      if (d.id === "info") return;
       var r = d.data(); if (!r) return;
       remoteT[d.id] = r.t || 0;
-      var l = entries[d.id];
-      if (!l || (r.t || 0) > (l.t || 0)) entries[d.id] = { n: String(r.n || ""), r: !!r.r, t: r.t || 0 };
+      var l = entries[d.id], n = String(r.n || "");
+      var mine = l ? l.n.trim() : "", theirs = n.trim();
+      if (session && session.joining && mine && mine !== theirs) {
+        /* first sync on this device: never drop a note written here */
+        var both = !theirs || mine.indexOf(theirs) > -1 ? l.n : (theirs.indexOf(mine) > -1 ? n : n + "\n\n" + l.n);
+        entries[d.id] = { n: both, r: !!(l.r || r.r), t: Date.now() };
+      } else if (!l || (r.t || 0) > (l.t || 0)) {
+        entries[d.id] = { n: n, r: !!r.r, t: r.t || 0 };
+      } else return;
+      changed[d.id] = true; any = true;
     });
+    if (!any) return;
     saveLocal();
     var ta = $("#note");
     renderStrip();
-    if (view === "read" && !(ta && document.activeElement === ta)) renderCard();
+    if (view === "read") {
+      if (!(ta && document.activeElement === ta)) renderCard();
+      else if (changed[ta.getAttribute("data-k")]) ta.value = entries[ta.getAttribute("data-k")].n;
+    }
     if (view === "notes") renderNotes();
+  }
+
+  /* ---------- Session code sync (hosted copy only) ---------- */
+  var FIREBASE = {
+    apiKey: "PASTE_KEY_HERE",
+    authDomain: "reading-plan-40f5e.firebaseapp.com",
+    projectId: "reading-plan-40f5e",
+    storageBucket: "reading-plan-40f5e.firebasestorage.app",
+    messagingSenderId: "1007003294277",
+    appId: "1:1007003294277:web:5c4a43a68318b24bcf612c"
+  };
+  var FB_VERSION = "13.4.0";
+  var SESSION_KEY = "readingPlanSession";
+  var ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  var session = null, fb = null, unsub = null, ready = false, sessionMsg = "";
+
+  function syncAvailable() { return !window.claude && /^AIza/.test(FIREBASE.apiKey); }
+  function fmtCode(c) { return c.match(/.{4}/g).join("-"); }
+  function newCode() {
+    var a = new Uint8Array(16); crypto.getRandomValues(a);
+    return Array.prototype.map.call(a, function (n) { return ALPHABET.charAt(n % 32); }).join("");
+  }
+  function readCode(t) {
+    var c = t.toUpperCase().replace(/[\s-]/g, "");
+    return /^[A-HJ-NP-Z2-9]{16}$/.test(c) ? c : null;
+  }
+  function loadFirebase() {
+    if (!fb) {
+      var base = "https://www.gstatic.com/firebasejs/" + FB_VERSION + "/";
+      fb = Promise.all([import(base + "firebase-app.js"), import(base + "firebase-firestore.js")]).then(function (m) {
+        return { f: m[1], db: m[1].getFirestore(m[0].initializeApp(FIREBASE)) };
+      });
+      fb.catch(function () { fb = null; });
+    }
+    return fb;
+  }
+  function withTimeout(p) {
+    return Promise.race([p, new Promise(function (ok, no) { setTimeout(function () { no(new Error("timeout")); }, 15000); })]);
+  }
+  function saveSession() {
+    try { if (session) localStorage.setItem(SESSION_KEY, JSON.stringify(session)); else localStorage.removeItem(SESSION_KEY); } catch (e) {}
+  }
+  function setSessionMsg(t) { sessionMsg = t; var x = $("#sessionMsg"); if (x) x.textContent = t; }
+  function syncError(err) {
+    if (err && err.code === "permission-denied") return "The database refused the request. Check the rules in Firestore.";
+    return "Couldn’t reach sync. Check your connection and reload the page. Notes are still saved on this device.";
+  }
+  function sessionCol(x, code) {
+    var f = x.f;
+    return {
+      direct: true,
+      doc: function (k) {
+        var ref = f.doc(x.db, "sessions", code, "days", k);
+        return { set: function (o) { return f.setDoc(ref, o); }, delete: function () { return f.setDoc(ref, { n: "", r: false, t: Date.now() }); } };
+      },
+      onSnapshot: function (next, fail) { return f.onSnapshot(f.collection(x.db, "sessions", code, "days"), { includeMetadataChanges: true }, next, fail); }
+    };
+  }
+  function connect() {
+    var code = session.code;
+    ready = false; remoteT = {};
+    setSessionMsg("Connecting…");
+    loadFirebase().then(function (x) {
+      if (!session || session.code !== code) return;
+      col = sessionCol(x, code);
+      unsub = col.onSnapshot(function (snap) {
+        if (!ready && snap.metadata.fromCache) return; /* wait for the server copy before merging or uploading */
+        mergeRemote(snap);
+        if (!ready) {
+          ready = true; session.joining = false; saveSession(); uploadNewer();
+          setSessionMsg("Connected. Your notes sync with this code.");
+        }
+      }, function (err) { col = null; setSessionMsg(syncError(err)); });
+    }).catch(function (err) { setSessionMsg(syncError(err)); });
+  }
+  function startSession(code, joining) {
+    session = { code: code, joining: joining }; saveSession(); renderNotes(); connect();
+  }
+  function stopSession() {
+    if (unsub) unsub();
+    unsub = null; col = null; ready = false; session = null; saveSession();
+    sessionMsg = "Stopped. Your notes are still on this device.";
+    renderNotes();
+  }
+  function infoRef(x, code) { return x.f.doc(x.db, "sessions", code, "days", "info"); }
+  function createSession() {
+    var code = newCode();
+    setSessionMsg("Creating your code…");
+    loadFirebase().then(function (x) {
+      return withTimeout(x.f.setDoc(infoRef(x, code), { n: "", r: false, t: Date.now() }));
+    }).then(function () { if (!session) startSession(code, false); })
+      .catch(function (err) { setSessionMsg(syncError(err)); });
+  }
+  function joinSession(text) {
+    var code = readCode(text);
+    if (!code) { setSessionMsg("That code doesn’t look right. It has 16 letters and numbers."); return; }
+    setSessionMsg("Looking for your notes…");
+    loadFirebase().then(function (x) {
+      return withTimeout(x.f.getDocFromServer(infoRef(x, code)));
+    }).then(function (found) {
+      if (!found.exists()) setSessionMsg("No session was found with that code. Check it and try again.");
+      else if (!session) startSession(code, true);
+    }).catch(function (err) { setSessionMsg(syncError(err)); });
+  }
+  function sessionBox() {
+    if (!syncAvailable()) return "";
+    var box = el("div", { class: "qbox session" }, el("h3", { text: "Use on another device" }));
+    if (session) {
+      box.append(
+        el("p", { text: "Your session code:" }),
+        el("p", { class: "code", text: fmtCode(session.code) }),
+        el("p", { class: "fine", text: "On your other device, open this page, go to My notes and enter this code. Anyone with the code can read and change your notes, so keep it private." }),
+        el("div", { class: "actions" },
+          el("button", { class: "btn", type: "button", text: "Copy code", onclick: function () {
+            if (!navigator.clipboard) { setSessionMsg("Press and hold the code to copy it."); return; }
+            navigator.clipboard.writeText(fmtCode(session.code)).then(function () { setSessionMsg("Code copied."); }, function () { setSessionMsg("Press and hold the code to copy it."); });
+          } }),
+          el("button", { class: "btn", type: "button", text: "Stop syncing on this device", onclick: stopSession })));
+    } else {
+      var input = el("input", { class: "search", type: "text", placeholder: "Enter a session code", "aria-label": "Session code", autocapitalize: "characters", autocomplete: "off", spellcheck: "false" });
+      box.append(
+        el("p", { class: "fine", text: "Create a code on your first device, then enter it on your other device." }),
+        input,
+        el("div", { class: "actions" },
+          el("button", { class: "btn primary", type: "button", text: "Create session code", onclick: createSession }),
+          el("button", { class: "btn", type: "button", text: "Enter session code", onclick: function () { joinSession(input.value); } })));
+    }
+    box.append(
+      el("p", { class: "fine", id: "sessionMsg", "aria-live": "polite", text: sessionMsg }),
+      el("p", { class: "fine", text: "Session notes are stored in an online database that the plan’s organizer can access." }));
+    return box;
+  }
+  function initSession() {
+    if (!syncAvailable()) return;
+    try { session = JSON.parse(localStorage.getItem(SESSION_KEY)); } catch (e) { session = null; }
+    if (session && readCode(String(session.code || ""))) connect(); else session = null;
   }
 
   function initCapabilities() {
@@ -1521,9 +1682,10 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
         el("div", { class: "stat" }, el("b", { text: String(read) }), el("span", { text: "Days read" })),
         el("div", { class: "stat" }, el("b", { text: String(notes) }), el("span", { text: "Notes" })),
         el("div", { class: "stat" }, el("b", { text: String(streak()) }), el("span", { text: "Day streak" }))),
+      sessionBox(),
       q, list,
       el("div", { class: "row" }, el("button", { class: "btn", type: "button", text: "Export my notes", onclick: doExport }), el("button", { class: "btn", type: "button", text: "Import notes", onclick: openImport }), el("span", { class: "fine", id: "exportMsg", style: "margin:0" })),
-      el("p", { class: "fine", text: "Your notes are private to you. If syncing isn’t available, they stay in this browser. Export a copy now and then, and use Import to load it on another device." })
+      session ? "" : el("p", { class: "fine", text: "Your notes are private to you. If syncing isn’t available, they stay in this browser. Export a copy now and then, and use Import to load it on another device." })
     );
     paint();
   }
@@ -1571,6 +1733,7 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
   });
   document.addEventListener("keydown", function (e) { if (e.key === "Escape") { $("#panel").hidden = true; $("#importPanel").hidden = true; } });
   initCapabilities();
+  initSession();
 })();
 </script>
 </body>
