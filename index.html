@@ -1330,7 +1330,7 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
 
   /* ---------- Session code sync (hosted copy only) ---------- */
   var FIREBASE = {
-    apiKey: "AIzaSyCzSkbJJR_veYINkuDt_lJk3wWlhO7PNM8",
+    apiKey: "PASTE_KEY_HERE",
     authDomain: "reading-plan-40f5e.firebaseapp.com",
     projectId: "reading-plan-40f5e",
     storageBucket: "reading-plan-40f5e.firebasestorage.app",
@@ -1593,11 +1593,11 @@ textarea { width: 100%; min-height: 168px; resize: vertical; padding: 12px 14px;
       BG[k] ? bgBox(BG[k], LIVE[k]) : "",
       NO_MEETING[k] ? el("p", { class: "notice", text: "No group meeting this Wednesday." }) : "",
       loc.d === weekLen(loc.w) - 1 ? questionsBox(loc.w, !!NO_MEETING[k]) : "",
-      prayToday(),
       el("hr"),
       el("label", { class: "q", for: "note", text: "Explain in your own words what you read. How does this apply to your life and what is God teaching you?" }),
       ta,
-      el("p", { class: "status", id: "status", "aria-live": "polite", text: e.n || e.r ? (col ? "Saved" : "Saved on this device") : "" })
+      el("p", { class: "status", id: "status", "aria-live": "polite", text: e.n || e.r ? (col ? "Saved" : "Saved on this device") : "" }),
+      prayToday()
     );
   }
 
